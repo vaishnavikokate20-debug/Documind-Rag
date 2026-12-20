@@ -789,3 +789,28 @@ button:disabled {
   outline: 2px solid #dc2626;
   outline-offset: 2px;
 }
+
+.history-document.activating {
+  opacity: 0.7;
+  pointer-events: none;
+}
+
+.streaming-cursor {
+  display: inline-block;
+  width: 7px;
+  height: 15px;
+  margin-left: 3px;
+  vertical-align: text-bottom;
+  background: var(--primary);
+  border-radius: 2px;
+  animation: cursorBlink 0.9s steps(2, start) infinite;
+}
+
+@keyframes cursorBlink {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0;
+  }
+}

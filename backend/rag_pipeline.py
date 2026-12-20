@@ -1,25 +1,58 @@
-
+from collections import OrderedDict
 import os
 from pathlib import Path
-import numpy as np
+import re
+import threading
 
 import chromadb
 from dotenv import load_dotenv
-from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from langchain_community.document_loaders import PyPDFLoader
-from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from langchain_groq import ChatGroq
-from langchain_core.messages import SystemMessage, HumanMessage
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env", override=True)
 VECTOR_STORE_PATH = BASE_DIR / "data" / "vector_store"
 COLLECTION_NAME = "pdf_documents_gemini"
 
+STOPWORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does",
+    "for", "from", "how", "i", "in", "is", "it", "me", "my", "of", "on",
+    "or", "that", "the", "this", "to", "was", "were", "what", "when",
+    "where", "which", "who", "why", "will", "with", "you", "your", "about",
+    "tell", "give", "please", "pdf", "document", "explain", "describe",
+})
+
+TOKEN_PATTERN = re.compile(r"[a-z0-9]+")
+
+
+def _tokenize(text):
+    return {
+        token
+        for token in TOKEN_PATTERN.findall(text.lower())
+        if len(token) > 1 and token not in STOPWORDS
+    }
+
+
+def _extract_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and item.get("type") == "text":
+                parts.append(item.get("text", ""))
+        return "".join(parts)
+    return str(content) if content else ""
+
+
 class RAGPipeline:
 
     def __init__(self):
-
         groq_api_key = os.getenv("GROQ_API_KEY")
         gemini_api_key = os.getenv("GEMINI_API_KEY")
 
@@ -29,303 +62,299 @@ class RAGPipeline:
         if not gemini_api_key:
             raise ValueError("GEMINI_API_KEY is missing.")
 
-        # Gemini embedding model
         self.embedding_model = GoogleGenerativeAIEmbeddings(
             model="models/gemini-embedding-001",
             google_api_key=gemini_api_key,
         )
 
-        # Groq language model
-        self.llm = ChatGroq(
-            model=os.getenv(
-                "GROQ_MODEL", "openai/gpt-oss-120b"
-            ),
-            groq_api_key=groq_api_key,
-            temperature=0,
-        )
+        groq_model = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+        llm_kwargs = {
+            "model": groq_model,
+            "groq_api_key": groq_api_key,
+            "temperature": 0,
+            "max_retries": 2,
+            "timeout": 45,
+        }
 
-        # Text splitter
+        # Reduce hidden chain-of-thought latency on reasoning models
+        # while keeping grounded RAG answers accurate.
+        if "gpt-oss" in groq_model.lower():
+            llm_kwargs["reasoning_effort"] = os.getenv("GROQ_REASONING_EFFORT", "low")
+
+        try:
+            self.llm = ChatGroq(**llm_kwargs)
+        except TypeError:
+            llm_kwargs.pop("reasoning_effort", None)
+            self.llm = ChatGroq(**llm_kwargs)
+
         self.text_splitter = RecursiveCharacterTextSplitter(
             chunk_size=900,
             chunk_overlap=150,
         )
 
-        # ChromaDB initialization
         VECTOR_STORE_PATH.mkdir(parents=True, exist_ok=True)
-
         self.chroma_client = chromadb.PersistentClient(
             path=str(VECTOR_STORE_PATH)
         )
-
-        self.collection = self._create_collection()
-
-        # Active document information
-        self.chunks = []
-        self.embeddings = []
-        self.sources = []
-        self.document_loaded = False
-        self.active_pdf_id = None
-
-    def _create_collection(self):
-
-        return self.chroma_client.get_or_create_collection(
+        self.collection = self.chroma_client.get_or_create_collection(
             name=COLLECTION_NAME,
             metadata={"hnsw:space": "cosine"},
         )
 
-    def load_pdf(self, file_path, filename):
+        # Thread-safe LRU cache for query embeddings to avoid repeat API calls.
+        self._query_cache = OrderedDict()
+        self._query_cache_lock = threading.Lock()
+        self._query_cache_max_size = 256
 
-        loader = PyPDFLoader(file_path)
+    def _embed_query_cached(self, question):
+        cache_key = " ".join(question.lower().split())
+
+        with self._query_cache_lock:
+            cached = self._query_cache.get(cache_key)
+            if cached is not None:
+                self._query_cache.move_to_end(cache_key)
+                return cached
+
+        vector = self.embedding_model.embed_query(question)
+
+        with self._query_cache_lock:
+            self._query_cache[cache_key] = vector
+            self._query_cache.move_to_end(cache_key)
+            while len(self._query_cache) > self._query_cache_max_size:
+                self._query_cache.popitem(last=False)
+
+        return vector
+
+    def has_pdf_chunks(self, pdf_id, user_id):
+        result = self.collection.get(
+            where={"$and": [{"pdf_id": pdf_id}, {"user_id": user_id}]},
+            limit=1,
+            include=[],
+        )
+        return len(result.get("ids") or []) > 0
+
+    def load_pdf(self, file_path, filename, user_id, pdf_id=None):
+        if not user_id:
+            raise ValueError("user_id is required to index a PDF.")
+
+        loader = PyPDFLoader(str(file_path))
         pages = loader.load()
 
         if not pages:
             raise ValueError("No readable pages found in this PDF.")
 
-        documents = self.text_splitter.split_documents(pages)
-
         documents = [
-            doc for doc in documents
+            doc
+            for doc in self.text_splitter.split_documents(pages)
             if doc.page_content.strip()
         ]
 
         if not documents:
             raise ValueError("No readable text found in this PDF.")
 
+        resolved_pdf_id = pdf_id or Path(file_path).stem
         chunks = [doc.page_content for doc in documents]
-
-        pdf_id = Path(file_path).stem
-        sources = []
-
-        for index, doc in enumerate(documents):
-
-            page_number = int(doc.metadata.get("page", 0)) + 1
-
-            sources.append({
+        sources = [
+            {
                 "filename": filename,
-                "pdf_id": pdf_id,
-                "page": page_number,
+                "pdf_id": resolved_pdf_id,
+                "user_id": user_id,
+                "page": int(doc.metadata.get("page", 0)) + 1,
                 "doc_index": index,
                 "content_length": len(doc.page_content),
-            })
-
-        # Generate embeddings using Gemini
-        vectors = self.embedding_model.embed_documents(chunks)
-
-        chunk_ids = [
-            f"{pdf_id}_chunk_{i}"
-            for i in range(len(chunks))
+            }
+            for index, doc in enumerate(documents)
         ]
 
-        # Remove existing chunks belonging to this PDF
-        all_data = self.collection.get(
-            include=["metadatas"]
-        )
+        # Batch document embeddings for reliability and throughput on large PDFs.
+        batch_size = 100
+        vectors = []
+        for start in range(0, len(chunks), batch_size):
+            batch = chunks[start:start + batch_size]
+            vectors.extend(self.embedding_model.embed_documents(batch))
 
-        existing_ids = [
-            chunk_id
-            for chunk_id, metadata in zip(
-                all_data["ids"], all_data["metadatas"]
+        chunk_ids = [f"{resolved_pdf_id}_chunk_{i}" for i in range(len(chunks))]
+
+        # Remove any previous chunks belonging to this specific PDF directly via filter.
+        self.collection.delete(where={"pdf_id": resolved_pdf_id})
+
+        # Add chunks in batches to stay well within ChromaDB limits.
+        for start in range(0, len(chunks), batch_size):
+            end = start + batch_size
+            self.collection.add(
+                ids=chunk_ids[start:end],
+                documents=chunks[start:end],
+                embeddings=vectors[start:end],
+                metadatas=sources[start:end],
             )
-            if metadata.get("pdf_id") == pdf_id
-        ]
-
-        if existing_ids:
-            self.collection.delete(ids=existing_ids)
-
-        # Store new PDF chunks and embeddings
-        self.collection.add(
-            ids=chunk_ids,
-            documents=chunks,
-            embeddings=vectors,
-            metadatas=sources,
-        )
-
-        # Update active document
-        self.chunks = chunks
-        self.embeddings = np.asarray(vectors)
-        self.sources = sources
-
-        self.document_loaded = True
-        self.active_pdf_id = pdf_id
 
         return {
             "filename": filename,
+            "pdf_id": resolved_pdf_id,
             "pages": len(pages),
             "chunks": len(chunks),
         }
 
-    def clear_document(self):
-        """Reset active document state without deleting stored PDFs."""
-
-        self.chunks = self.collection.get(
-            include=["documents"]
-        )["documents"] or []
-
-        self.sources = self.collection.get(
-            include=["metadatas"]
-        )["metadatas"] or []
-
-        self.document_loaded = len(self.chunks) > 0
-        self.active_pdf_id = None
-
-    def delete_pdf_chunks(self, pdf_id):
-        """Delete chunks belonging to one specific PDF."""
-
-        all_data = self.collection.get(
-            include=["metadatas"]
+    def delete_pdf_chunks(self, pdf_id, user_id):
+        """Delete chunks belonging to one specific user's PDF without scanning the whole DB."""
+        existing = self.collection.get(
+            where={"$and": [{"pdf_id": pdf_id}, {"user_id": user_id}]},
+            include=[],
         )
-
-        chunk_ids = [
-            chunk_id
-            for chunk_id, metadata in zip(
-                all_data["ids"], all_data["metadatas"]
-            )
-            if metadata.get("pdf_id") == pdf_id
-        ]
-
+        chunk_ids = existing.get("ids") or []
         if chunk_ids:
             self.collection.delete(ids=chunk_ids)
-
-        if self.active_pdf_id == pdf_id:
-            self.clear_document()
-
         return len(chunk_ids)
 
-    def answer(self, question, top_k=5):
+    def _retrieve_sources(self, question, pdf_id, user_id, top_k=5, chunk_count=None):
+        query_vector = self._embed_query_cached(question)
 
-        if not self.document_loaded:
-            raise ValueError("Upload a PDF before asking a question.")
+        candidate_k = max(top_k * 2, 10)
+        if chunk_count is not None and chunk_count > 0:
+            candidate_k = min(candidate_k, chunk_count)
 
-        question = question.strip()
-
-        if not question:
-            raise ValueError("Please enter a question.")
-
-        if not self.active_pdf_id:
-            raise ValueError("Please select or activate a PDF first.")
-
-        # Generate question embedding using Gemini
-        query_vector = np.array(
-            self.embedding_model.embed_query(question)
-        )
-
-        active_pdf_data = self.collection.get(
-            where={"pdf_id": self.active_pdf_id},
-            include=["metadatas"],
-        )
-
-        active_pdf_count = len(active_pdf_data["ids"])
-
-        if active_pdf_count == 0:
-            raise ValueError(
-                "No indexed chunks found for the selected PDF. "
-                "Please activate the PDF again."
-            )
-
-        # Retrieve relevant chunks from the active PDF only
         result = self.collection.query(
-            query_embeddings=[query_vector.tolist()],
-            n_results=min(top_k, active_pdf_count),
-            where={"pdf_id": self.active_pdf_id},
+            query_embeddings=[query_vector],
+            n_results=candidate_k,
+            where={"$and": [{"pdf_id": pdf_id}, {"user_id": user_id}]},
             include=["documents", "metadatas", "distances"],
         )
 
-        print("\n========== RETRIEVED PDF PASSAGES ==========")
+        docs = (result.get("documents") or [[]])[0]
+        metadatas = (result.get("metadatas") or [[]])[0]
+        distances = (result.get("distances") or [[]])[0]
 
-        for index, (chunk, metadata, distance) in enumerate(
-            zip(
-                result["documents"][0],
-                result["metadatas"][0],
-                result["distances"][0],
-            ),
-            start=1,
-        ):
-            print(f"\nPassage {index}")
-            print(f"PDF: {metadata.get('filename')}")
-            print(f"Page: {metadata.get('page')}")
-            print(f"Similarity score: {1 - distance:.4f}")
-            print(f"Text: {chunk[:1000]}")
+        if not docs:
+            raise ValueError(
+                "No indexed chunks found for the selected PDF. "
+                "Please select or re-upload the PDF."
+            )
 
-        print("\n============================================\n")
+        # Lightweight hybrid re-ranking: blend vector cosine similarity with
+        # exact keyword overlap so specific names, numbers, and terms rank higher.
+        query_tokens = _tokenize(question)
+        scored_items = []
 
-        retrieved_chunks = result["documents"][0]
-        retrieved_metadata = result["metadatas"][0]
-        distances = result["distances"][0]
+        for chunk, metadata, distance in zip(docs, metadatas, distances):
+            vector_score = float(1.0 - distance)
+            if query_tokens:
+                chunk_tokens = _tokenize(chunk)
+                lexical_score = len(query_tokens & chunk_tokens) / len(query_tokens)
+                combined_score = 0.80 * vector_score + 0.20 * lexical_score
+            else:
+                combined_score = vector_score
 
-        context_parts = []
-        retrieved_sources = []
-
-        for chunk, metadata, distance in zip(
-            retrieved_chunks,
-            retrieved_metadata,
-            distances,
-        ):
-
-            page = metadata["page"]
-
-            context_parts.append(f"[Page {page}] {chunk}")
-
-            retrieved_sources.append({
-                "filename": metadata["filename"],
-                "page": page,
+            scored_items.append({
+                "filename": metadata.get("filename", ""),
+                "page": metadata.get("page", 1),
+                "doc_index": metadata.get("doc_index", 0),
                 "text": chunk,
-                "score": float(1 - distance),
+                "score": vector_score,
+                "_rank_score": combined_score,
             })
 
-        context = "\n\n".join(context_parts)
+        scored_items.sort(key=lambda item: item["_rank_score"], reverse=True)
+        selected = scored_items[:top_k]
+
+        # Order selected chunks naturally by page/position for cleaner LLM reading.
+        selected.sort(key=lambda item: (item["page"], item["doc_index"]))
+
+        return [
+            {
+                "filename": item["filename"],
+                "page": item["page"],
+                "text": item["text"],
+                "score": round(item["score"], 4),
+            }
+            for item in selected
+        ]
+
+    def _build_messages(self, question, sources, chat_history=None):
+        context = "\n\n".join(
+            f"[Page {source['page']}] {source['text']}"
+            for source in sources
+        )
 
         messages = [
-
             SystemMessage(
                 content=(
-                    "You are a PDF question-answering assistant. "
-                    "Answer the user's question completely using only "
-                    "the supplied PDF context.\n\n"
-
-                    "Follow these rules carefully:\n"
-                    "1. Include all important points from the context "
-                    "that directly answer the question.\n"
-                    "2. Do not stop after mentioning only the first "
-                    "point when the context contains several relevant points.\n"
-                    "3. For questions asking 'explain', provide a clear "
-                    "explanation with relevant details from the PDF.\n"
-                    "4. For questions asking 'list', include all relevant "
-                    "items available in the supplied context.\n"
-                    "5. For questions asking 'compare', cover relevant "
-                    "differences available in the context.\n"
-                    "6. Use simple, clear language while preserving "
-                    "the meaning of the PDF.\n"
-                    "7. Do not add unrelated information, outside "
-                    "knowledge, or invented facts.\n"
-                    "8. If the supplied context contains only part of "
-                    "the answer, explain that the answer is incomplete.\n"
-                    "9. If the answer is not supported by the context, "
-                    "say that you could not find the information "
-                    "in the provided PDFs.\n"
-                    "10. Keep the answer as detailed as the question "
-                    "requires. Do not force every answer to be short."
+                    "You are DocuMind, a fast and accurate PDF question-answering assistant. "
+                    "Answer using only the supplied PDF context (and prior conversation turns only to resolve references like 'it', 'that', or 'point 2').\n\n"
+                    "Rules:\n"
+                    "1. Be accurate and include all key points from the context that directly answer the question.\n"
+                    "2. Cite relevant page numbers inline when helpful (e.g., [Page 3]).\n"
+                    "3. For 'list' or 'compare' questions, cover all relevant items or differences found in the context.\n"
+                    "4. For 'explain' questions, explain clearly in simple language.\n"
+                    "5. Never invent facts or add outside knowledge.\n"
+                    "6. If the context only partially answers the question, state what is missing.\n"
+                    "7. If the answer is not in the context, say you could not find it in the provided PDF.\n"
+                    "8. Match detail to the question without unnecessary filler."
                 )
-            ),
+            )
+        ]
 
+        if chat_history:
+            for turn in chat_history[-6:]:
+                role = turn.get("role")
+                content = (turn.get("content") or "").strip()
+                if not content:
+                    continue
+                if role == "user":
+                    messages.append(HumanMessage(content=content))
+                elif role == "assistant":
+                    # Keep prior assistant context compact for lower token latency.
+                    compact = content[:1000]
+                    messages.append(AIMessage(content=compact))
+
+        messages.append(
             HumanMessage(
                 content=(
                     f"PDF context:\n{context}\n\n"
                     f"Question: {question}"
                 )
-            ),
-        ]
+            )
+        )
 
-        print("\n========== QUESTION ==========")
-        print(question)
+        return messages
 
-        print("\n========== CONTEXT SENT TO AI ==========")
-        print(context)
+    def prepare_answer(self, question, pdf_id, user_id, top_k=5, chunk_count=None, chat_history=None):
+        cleaned_question = question.strip()
+        if not cleaned_question:
+            raise ValueError("Please enter a question.")
+        if not pdf_id or not user_id:
+            raise ValueError("Please select or upload a PDF before asking a question.")
 
-        print("\n========== END CONTEXT ==========\n")
+        sources = self._retrieve_sources(
+            cleaned_question,
+            pdf_id=pdf_id,
+            user_id=user_id,
+            top_k=top_k,
+            chunk_count=chunk_count,
+        )
+        messages = self._build_messages(cleaned_question, sources, chat_history=chat_history)
+        return sources, messages
 
+    def answer(self, question, pdf_id, user_id, top_k=5, chunk_count=None, chat_history=None):
+        sources, messages = self.prepare_answer(
+            question,
+            pdf_id=pdf_id,
+            user_id=user_id,
+            top_k=top_k,
+            chunk_count=chunk_count,
+            chat_history=chat_history,
+        )
         response = self.llm.invoke(messages)
-
         return {
-            "answer": response.content,
-            "sources": retrieved_sources,
+            "answer": _extract_text(response.content),
+            "sources": sources,
         }
+
+    def generate_answer(self, messages):
+        response = self.llm.invoke(messages)
+        return _extract_text(response.content)
+
+    def stream_tokens(self, messages):
+        for chunk in self.llm.stream(messages):
+            token = _extract_text(getattr(chunk, "content", ""))
+            if token:
+                yield token
