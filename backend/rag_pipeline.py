@@ -58,10 +58,10 @@ def _is_rate_limit_error(exc: Exception) -> bool:
     return "429" in message or "RESOURCE_EXHAUSTED" in message or "RATE LIMIT" in message
 
 
-def _extract_retry_delay(exc: Exception, default: float = 20.0) -> float:
+def _extract_retry_delay(exc: Exception, default: float = 10.0) -> float:
     match = RETRY_DELAY_PATTERN.search(str(exc))
     if match:
-        return min(float(match.group(1)) + 1.5, 65.0)
+        return float(match.group(1)) + 1.0
     return default
 
 
@@ -214,7 +214,7 @@ class RAGPipeline:
         )
         return len(result.get("ids") or []) > 0
 
-    def _embed_documents_with_retry(self, chunks, batch_size=25, max_retries=2):
+    def _embed_documents_with_retry(self, chunks, batch_size=50, max_retries=1):
         vectors = []
         for start in range(0, len(chunks), batch_size):
             batch = chunks[start:start + batch_size]
@@ -226,13 +226,15 @@ class RAGPipeline:
                 except Exception as exc:
                     if not _is_rate_limit_error(exc):
                         raise
-                    if attempt >= max_retries:
-                        wait_hint = int(round(_extract_retry_delay(exc, default=60.0)))
+                    delay = _extract_retry_delay(exc, default=15.0)
+                    # Never sleep longer than 15s inside an HTTP request so Render's
+                    # reverse proxy doesn't time out and drop CORS headers.
+                    if attempt >= max_retries or delay > 15.0:
+                        wait_hint = max(10, min(int(round(delay)), 65))
                         raise EmbeddingRateLimitError(
                             "Gemini's free-tier embedding limit (100 chunks/minute) was reached. "
                             f"Please wait about {wait_hint} seconds and try uploading again."
                         ) from exc
-                    delay = _extract_retry_delay(exc, default=25.0)
                     time.sleep(delay)
                     attempt += 1
         return vectors
@@ -276,8 +278,8 @@ class RAGPipeline:
             for index, doc in enumerate(documents)
         ]
 
-        # Embed in smaller batches with automatic retry/backoff for free-tier 429 limits.
-        batch_size = 25
+        # Embed in batches with bounded retry/backoff for free-tier 429 limits.
+        batch_size = 50
         vectors = self._embed_documents_with_retry(chunks, batch_size=batch_size)
 
         chunk_ids = [f"{resolved_pdf_id}_chunk_{i}" for i in range(len(chunks))]

@@ -79,10 +79,32 @@ function App() {
     async (path, options = {}) => {
       const headers = new Headers(options.headers || {});
       headers.set("X-User-Id", userId);
-      return fetch(`${API_URL}${path}`, {
-        ...options,
-        headers,
-      });
+
+      const attemptFetch = () =>
+        fetch(`${API_URL}${path}`, {
+          ...options,
+          headers,
+        });
+
+      try {
+        return await attemptFetch();
+      } catch (err) {
+        if (err instanceof TypeError) {
+          // Retry once after a brief pause in case the backend is waking up or restarting.
+          await new Promise((resolve) => setTimeout(resolve, 2000));
+          try {
+            return await attemptFetch();
+          } catch (retryErr) {
+            if (retryErr instanceof TypeError) {
+              throw new Error(
+                "Could not reach the backend server. It may be waking up or restarting — please wait a few seconds and try again."
+              );
+            }
+            throw retryErr;
+          }
+        }
+        throw err;
+      }
     },
     [userId]
   );
