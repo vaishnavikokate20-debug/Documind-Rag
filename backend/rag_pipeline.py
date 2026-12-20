@@ -1,4 +1,5 @@
 from collections import OrderedDict
+import math
 import os
 from pathlib import Path
 import re
@@ -25,6 +26,21 @@ STOPWORDS = frozenset({
     "where", "which", "who", "why", "will", "with", "you", "your", "about",
     "tell", "give", "please", "pdf", "document", "explain", "describe",
 })
+
+BROAD_QUERY_TERMS = frozenset({
+    "all", "list", "compare", "comparison", "difference", "differences",
+    "summarize", "summary", "overview", "everything", "types", "features",
+    "advantages", "disadvantages", "benefits", "limitations", "many",
+    "count", "total", "questions", "topics", "points", "steps", "sections",
+})
+
+FOLLOWUP_TERMS = frozenset({
+    "it", "its", "this", "that", "those", "these", "them", "they", "above",
+    "previous", "more", "further", "elaborate", "example", "examples",
+    "else", "same", "also", "again", "next", "continue", "detail", "details",
+})
+
+FULL_DOC_CHUNK_THRESHOLD = 14
 
 TOKEN_PATTERN = re.compile(r"[a-z0-9]+")
 RETRY_DELAY_PATTERN = re.compile(
@@ -53,8 +69,39 @@ def _tokenize(text):
     return {
         token
         for token in TOKEN_PATTERN.findall(text.lower())
-        if len(token) > 1 and token not in STOPWORDS
+        if (len(token) > 1 or token.isdigit()) and token not in STOPWORDS
     }
+
+
+def _clean_pdf_text(text):
+    cleaned = text.replace("\x00", " ").replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = re.sub(r"[ \t]+", " ", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
+def _is_broad_question(question):
+    words = set(TOKEN_PATTERN.findall(question.lower()))
+    return bool(words & BROAD_QUERY_TERMS) or "how many" in question.lower()
+
+
+def _build_retrieval_query(question, chat_history=None):
+    if not chat_history:
+        return question
+
+    words = TOKEN_PATTERN.findall(question.lower())
+    is_short_or_followup = len(words) <= 6 or bool(set(words) & FOLLOWUP_TERMS)
+    if not is_short_or_followup:
+        return question
+
+    for turn in reversed(chat_history):
+        if turn.get("role") == "user":
+            prev = (turn.get("content") or "").strip()
+            if prev and prev.lower() != question.lower():
+                return f"{prev} {question}"
+            break
+
+    return question
 
 
 def _extract_text(content):
@@ -97,10 +144,11 @@ class RAGPipeline:
             "timeout": 45,
         }
 
-        # Reduce hidden chain-of-thought latency on reasoning models
-        # while keeping grounded RAG answers accurate.
+        # Use balanced 'medium' reasoning effort on gpt-oss models so answers
+        # stay accurate (especially for counting, comparisons, and multi-point facts)
+        # while streaming tokens keeps perceived latency low.
         if "gpt-oss" in groq_model.lower():
-            llm_kwargs["reasoning_effort"] = os.getenv("GROQ_REASONING_EFFORT", "low")
+            llm_kwargs["reasoning_effort"] = os.getenv("GROQ_REASONING_EFFORT", "medium")
 
         try:
             self.llm = ChatGroq(**llm_kwargs)
@@ -108,11 +156,12 @@ class RAGPipeline:
             llm_kwargs.pop("reasoning_effort", None)
             self.llm = ChatGroq(**llm_kwargs)
 
-        # Larger chunks cut Gemini free-tier embedding requests roughly in half
-        # while keeping lists, tables, and explanations intact for better answers.
+        # Focused sentence-aware chunks improve embedding precision and recall
+        # while batching + 429 retry keeps uploads resilient on Gemini Free Tier.
         self.text_splitter = RecursiveCharacterTextSplitter(
-            chunk_size=1800,
-            chunk_overlap=200,
+            chunk_size=1100,
+            chunk_overlap=220,
+            separators=["\n\n", "\n", ". ", "? ", "! ", "; ", ", ", " ", ""],
         )
 
         VECTOR_STORE_PATH.mkdir(parents=True, exist_ok=True)
@@ -198,6 +247,9 @@ class RAGPipeline:
         if not pages:
             raise ValueError("No readable pages found in this PDF.")
 
+        for page in pages:
+            page.page_content = _clean_pdf_text(page.page_content or "")
+
         documents = [
             doc
             for doc in self.text_splitter.split_documents(pages)
@@ -261,10 +313,50 @@ class RAGPipeline:
                 self.collection.delete(ids=chunk_ids)
         return len(chunk_ids)
 
-    def _retrieve_sources(self, question, pdf_id, user_id, top_k=4, chunk_count=None):
-        query_vector = self._embed_query_cached(question)
+    def _get_all_pdf_sources(self, pdf_id, user_id):
+        result = self.collection.get(
+            where={"$and": [{"pdf_id": pdf_id}, {"user_id": user_id}]},
+            include=["documents", "metadatas"],
+        )
+        docs = result.get("documents") or []
+        metadatas = result.get("metadatas") or []
+        if not docs:
+            return []
 
-        candidate_k = max(top_k * 2, 10)
+        items = [
+            {
+                "filename": metadata.get("filename", ""),
+                "page": metadata.get("page", 1),
+                "doc_index": metadata.get("doc_index", 0),
+                "text": chunk,
+                "score": 1.0,
+            }
+            for chunk, metadata in zip(docs, metadatas)
+        ]
+        items.sort(key=lambda item: (item["page"], item["doc_index"]))
+        return [
+            {
+                "filename": item["filename"],
+                "page": item["page"],
+                "text": item["text"],
+                "score": item["score"],
+            }
+            for item in items
+        ]
+
+    def _retrieve_sources(self, question, pdf_id, user_id, top_k=6, chunk_count=None, chat_history=None):
+        # For short PDFs, pass every chunk in natural page order for 100% recall
+        # (fixes counting, listing, summarizing, and exact-detail questions completely).
+        if chunk_count is not None and 0 < chunk_count <= FULL_DOC_CHUNK_THRESHOLD:
+            full_sources = self._get_all_pdf_sources(pdf_id, user_id)
+            if full_sources:
+                return full_sources
+
+        retrieval_query = _build_retrieval_query(question, chat_history=chat_history)
+        query_vector = self._embed_query_cached(retrieval_query)
+
+        effective_top_k = max(top_k, 8) if _is_broad_question(question) else top_k
+        candidate_k = max(effective_top_k * 3, 20)
         if chunk_count is not None and chunk_count > 0:
             candidate_k = min(candidate_k, chunk_count)
 
@@ -285,17 +377,59 @@ class RAGPipeline:
                 "Please select or re-upload the PDF."
             )
 
-        # Lightweight hybrid re-ranking: blend vector cosine similarity with
-        # exact keyword overlap so specific names, numbers, and terms rank higher.
-        query_tokens = _tokenize(question)
-        scored_items = []
+        # If the vector query returned a small PDF after all, keep everything in order.
+        if len(docs) <= effective_top_k:
+            selected = [
+                {
+                    "filename": metadata.get("filename", ""),
+                    "page": metadata.get("page", 1),
+                    "doc_index": metadata.get("doc_index", 0),
+                    "text": chunk,
+                    "score": float(1.0 - distance),
+                }
+                for chunk, metadata, distance in zip(docs, metadatas, distances)
+            ]
+            selected.sort(key=lambda item: (item["page"], item["doc_index"]))
+            return [
+                {
+                    "filename": item["filename"],
+                    "page": item["page"],
+                    "text": item["text"],
+                    "score": round(item["score"], 4),
+                }
+                for item in selected
+            ]
 
-        for chunk, metadata, distance in zip(docs, metadatas, distances):
+        # IDF-weighted hybrid re-ranking: combines cosine similarity with rare
+        # keyword matches, exact numbers, and exact short-phrase matches.
+        query_tokens = _tokenize(retrieval_query)
+        question_lower = " ".join(question.lower().split())
+        chunk_token_sets = [_tokenize(chunk) for chunk in docs]
+
+        num_docs = len(docs)
+        idf = {}
+        if query_tokens:
+            for token in query_tokens:
+                df = sum(1 for token_set in chunk_token_sets if token in token_set)
+                idf[token] = math.log((num_docs + 1.0) / (df + 1.0)) + 1.0
+            max_idf_sum = sum(idf.values()) or 1.0
+        else:
+            max_idf_sum = 1.0
+
+        scored_items = []
+        for chunk, metadata, distance, chunk_tokens in zip(
+            docs, metadatas, distances, chunk_token_sets
+        ):
             vector_score = float(1.0 - distance)
             if query_tokens:
-                chunk_tokens = _tokenize(chunk)
-                lexical_score = len(query_tokens & chunk_tokens) / len(query_tokens)
-                combined_score = 0.80 * vector_score + 0.20 * lexical_score
+                matched_idf = sum(idf[t] for t in (query_tokens & chunk_tokens))
+                lexical_score = matched_idf / max_idf_sum
+                phrase_bonus = (
+                    0.08
+                    if len(question_lower) >= 6 and question_lower in chunk.lower()
+                    else 0.0
+                )
+                combined_score = 0.72 * vector_score + 0.28 * lexical_score + phrase_bonus
             else:
                 combined_score = vector_score
 
@@ -309,7 +443,7 @@ class RAGPipeline:
             })
 
         scored_items.sort(key=lambda item: item["_rank_score"], reverse=True)
-        selected = scored_items[:top_k]
+        selected = scored_items[:effective_top_k]
 
         # Order selected chunks naturally by page/position for cleaner LLM reading.
         selected.sort(key=lambda item: (item["page"], item["doc_index"]))
@@ -333,23 +467,28 @@ class RAGPipeline:
         messages = [
             SystemMessage(
                 content=(
-                    "You are DocuMind, a fast and accurate PDF question-answering assistant. "
-                    "Answer using only the supplied PDF context (and prior conversation turns only to resolve references like 'it', 'that', or 'point 2').\n\n"
-                    "Rules:\n"
-                    "1. Be accurate and include all key points from the context that directly answer the question.\n"
-                    "2. Cite relevant page numbers inline when helpful (e.g., [Page 3]).\n"
-                    "3. For 'list' or 'compare' questions, cover all relevant items or differences found in the context.\n"
-                    "4. For 'explain' questions, explain clearly in simple language.\n"
-                    "5. Never invent facts or add outside knowledge.\n"
-                    "6. If the context only partially answers the question, state what is missing.\n"
-                    "7. If the answer is not in the context, say you could not find it in the provided PDF.\n"
-                    "8. Match detail to the question without unnecessary filler."
+                    "You are DocuMind, a highly accurate PDF question-answering assistant. "
+                    "Answer the user's question strictly using ONLY the supplied PDF context "
+                    "(use prior conversation turns only to resolve references like 'it', 'that', or 'point 2').\n\n"
+                    "Follow these rules carefully:\n"
+                    "1. Double-check all facts, names, dates, formulas, and counts against the PDF context before answering.\n"
+                    "2. Include ALL important points from the context that directly answer the question; do not stop after the first point.\n"
+                    "3. Preserve exact terminology, numbers, and wording from the PDF when precision matters.\n"
+                    "4. Cite relevant page numbers inline (e.g., [Page 3]).\n"
+                    "5. For 'list' questions, include every relevant item present in the context.\n"
+                    "6. For 'compare' questions, cover all relevant differences and similarities in the context.\n"
+                    "7. For 'explain' questions, give a clear, thorough explanation in simple language.\n"
+                    "8. Never invent facts, guess missing values, or add outside knowledge.\n"
+                    "9. If the context contains only part of the answer, state clearly what is present and what is missing.\n"
+                    "10. If the answer is not supported by the context, say clearly that you could not find it in the provided PDF.\n"
+                    "11. Match the level of detail to the question."
                 )
             )
         ]
 
         if chat_history:
-            for turn in chat_history[-6:]:
+            trimmed = chat_history[-6:]
+            for idx, turn in enumerate(trimmed):
                 role = turn.get("role")
                 content = (turn.get("content") or "").strip()
                 if not content:
@@ -357,9 +496,8 @@ class RAGPipeline:
                 if role == "user":
                     messages.append(HumanMessage(content=content))
                 elif role == "assistant":
-                    # Keep prior assistant context compact for lower token latency.
-                    compact = content[:1000]
-                    messages.append(AIMessage(content=compact))
+                    limit = 1800 if idx >= len(trimmed) - 2 else 800
+                    messages.append(AIMessage(content=content[:limit]))
 
         messages.append(
             HumanMessage(
@@ -372,7 +510,7 @@ class RAGPipeline:
 
         return messages
 
-    def prepare_answer(self, question, pdf_id, user_id, top_k=4, chunk_count=None, chat_history=None):
+    def prepare_answer(self, question, pdf_id, user_id, top_k=6, chunk_count=None, chat_history=None):
         cleaned_question = question.strip()
         if not cleaned_question:
             raise ValueError("Please enter a question.")
@@ -385,11 +523,12 @@ class RAGPipeline:
             user_id=user_id,
             top_k=top_k,
             chunk_count=chunk_count,
+            chat_history=chat_history,
         )
         messages = self._build_messages(cleaned_question, sources, chat_history=chat_history)
         return sources, messages
 
-    def answer(self, question, pdf_id, user_id, top_k=4, chunk_count=None, chat_history=None):
+    def answer(self, question, pdf_id, user_id, top_k=6, chunk_count=None, chat_history=None):
         sources, messages = self.prepare_answer(
             question,
             pdf_id=pdf_id,
