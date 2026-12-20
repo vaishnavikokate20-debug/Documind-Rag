@@ -342,24 +342,32 @@ function App() {
 
     setError("");
     setQuestion("");
-    setMessages((previous) => [...previous, { role: "user", content: text }]);
+    const assistantMsgId = `assistant_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    setMessages((previous) => [
+      ...previous,
+      { role: "user", content: text },
+    ]);
     setLoading(true);
     setStreaming(false);
 
-    let assistantAdded = false;
-
-    const updateLastAssistant = (updater) => {
+    const upsertAssistant = (updater) => {
       setMessages((previous) => {
-        if (!assistantAdded) {
-          assistantAdded = true;
+        const existingIndex = previous.findIndex(
+          (item) => item.id === assistantMsgId
+        );
+        if (existingIndex === -1) {
           return [
             ...previous,
-            updater({ role: "assistant", content: "", sources: [] }),
+            updater({
+              id: assistantMsgId,
+              role: "assistant",
+              content: "",
+              sources: [],
+            }),
           ];
         }
         const next = [...previous];
-        const lastIndex = next.length - 1;
-        next[lastIndex] = updater(next[lastIndex]);
+        next[existingIndex] = updater(next[existingIndex]);
         return next;
       });
     };
@@ -378,8 +386,8 @@ function App() {
 
       if (!response.body) {
         const data = await response.json();
-        updateLastAssistant(() => ({
-          role: "assistant",
+        upsertAssistant((current) => ({
+          ...current,
           content: data.answer || "",
           sources: data.sources || [],
         }));
@@ -397,17 +405,17 @@ function App() {
         const payload = JSON.parse(line);
 
         if (payload.type === "sources") {
-          updateLastAssistant((current) => ({
+          upsertAssistant((current) => ({
             ...current,
             sources: payload.sources || [],
           }));
         } else if (payload.type === "token") {
-          updateLastAssistant((current) => ({
+          upsertAssistant((current) => ({
             ...current,
             content: `${current.content}${payload.token || ""}`,
           }));
         } else if (payload.type === "done" && payload.answer !== undefined) {
-          updateLastAssistant((current) => ({
+          upsertAssistant((current) => ({
             ...current,
             content: payload.answer || current.content,
           }));

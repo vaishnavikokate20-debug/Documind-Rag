@@ -89,9 +89,8 @@ def _build_retrieval_query(question, chat_history=None):
     if not chat_history:
         return question
 
-    words = TOKEN_PATTERN.findall(question.lower())
-    is_short_or_followup = len(words) <= 6 or bool(set(words) & FOLLOWUP_TERMS)
-    if not is_short_or_followup:
+    words = set(TOKEN_PATTERN.findall(question.lower()))
+    if not (words & FOLLOWUP_TERMS):
         return question
 
     for turn in reversed(chat_history):
@@ -498,6 +497,8 @@ class RAGPipeline:
                 if role == "user":
                     messages.append(HumanMessage(content=content))
                 elif role == "assistant":
+                    if "could not find" in content.lower():
+                        continue
                     limit = 1800 if idx >= len(trimmed) - 2 else 800
                     messages.append(AIMessage(content=content[:limit]))
 
