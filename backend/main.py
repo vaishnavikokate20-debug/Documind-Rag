@@ -13,7 +13,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 import history_db
-from rag_pipeline import RAGPipeline
+from rag_pipeline import EmbeddingRateLimitError, RAGPipeline
 
 BASE_DIR = Path(__file__).resolve().parent
 UPLOAD_DIR = BASE_DIR / "data" / "uploaded_pdfs"
@@ -188,6 +188,16 @@ def activate_pdf(pdf_id: str, user_id: str = Depends(get_user_id)):
         }
     except HTTPException:
         raise
+    except EmbeddingRateLimitError as exc:
+        raise HTTPException(
+            status_code=429,
+            detail=str(exc),
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc),
+        )
     except Exception as exc:
         raise HTTPException(
             status_code=500,
@@ -298,6 +308,20 @@ async def upload_pdf(
         if stored_path.exists():
             stored_path.unlink()
         raise
+    except EmbeddingRateLimitError as exc:
+        if stored_path.exists():
+            stored_path.unlink()
+        raise HTTPException(
+            status_code=429,
+            detail=str(exc),
+        )
+    except ValueError as exc:
+        if stored_path.exists():
+            stored_path.unlink()
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc),
+        )
     except Exception as exc:
         if stored_path.exists():
             stored_path.unlink()
@@ -375,6 +399,11 @@ def chat(request: ChatRequest, user_id: str = Depends(get_user_id)):
         }
     except HTTPException:
         raise
+    except EmbeddingRateLimitError as exc:
+        raise HTTPException(
+            status_code=429,
+            detail=str(exc),
+        )
     except Exception as exc:
         raise HTTPException(
             status_code=500,
@@ -388,6 +417,11 @@ def chat_stream(request: ChatRequest, user_id: str = Depends(get_user_id)):
         pipeline, pdf_id, question, sources, messages = _prepare_chat(request, user_id)
     except HTTPException:
         raise
+    except EmbeddingRateLimitError as exc:
+        raise HTTPException(
+            status_code=429,
+            detail=str(exc),
+        )
     except Exception as exc:
         raise HTTPException(
             status_code=500,

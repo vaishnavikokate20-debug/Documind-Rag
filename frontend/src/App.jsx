@@ -263,10 +263,19 @@ function App() {
         body: formData,
       });
 
-      const data = await response.json();
+      const data = await response.json().catch(() => null);
 
       if (!response.ok) {
-        throw new Error(data.detail || "PDF upload failed.");
+        throw new Error(
+          data?.detail ||
+            (response.status === 429
+              ? "The AI service is temporarily busy. Please wait about a minute and try again."
+              : `PDF upload failed (HTTP ${response.status}). Please try again.`)
+        );
+      }
+
+      if (!data?.id) {
+        throw new Error("Unexpected response from server while processing PDF.");
       }
 
       const resolvedName = data.filename || file.name;

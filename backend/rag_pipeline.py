@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import re
 import threading
+import time
 
 import chromadb
 from dotenv import load_dotenv
@@ -26,6 +27,26 @@ STOPWORDS = frozenset({
 })
 
 TOKEN_PATTERN = re.compile(r"[a-z0-9]+")
+RETRY_DELAY_PATTERN = re.compile(
+    r"(?:retry\s+in|retryDelay['\"]?\s*[:=]\s*['\"]?)\s*(\d+(?:\.\d+)?)\s*s",
+    re.IGNORECASE,
+)
+
+
+class EmbeddingRateLimitError(RuntimeError):
+    """Raised when the embedding API exceeds its rate limit after retries."""
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    message = str(exc).upper()
+    return "429" in message or "RESOURCE_EXHAUSTED" in message or "RATE LIMIT" in message
+
+
+def _extract_retry_delay(exc: Exception, default: float = 20.0) -> float:
+    match = RETRY_DELAY_PATTERN.search(str(exc))
+    if match:
+        return min(float(match.group(1)) + 1.5, 65.0)
+    return default
 
 
 def _tokenize(text):
@@ -87,9 +108,11 @@ class RAGPipeline:
             llm_kwargs.pop("reasoning_effort", None)
             self.llm = ChatGroq(**llm_kwargs)
 
+        # Larger chunks cut Gemini free-tier embedding requests roughly in half
+        # while keeping lists, tables, and explanations intact for better answers.
         self.text_splitter = RecursiveCharacterTextSplitter(
-            chunk_size=900,
-            chunk_overlap=150,
+            chunk_size=1800,
+            chunk_overlap=200,
         )
 
         VECTOR_STORE_PATH.mkdir(parents=True, exist_ok=True)
@@ -100,6 +123,7 @@ class RAGPipeline:
             name=COLLECTION_NAME,
             metadata={"hnsw:space": "cosine"},
         )
+        self._chroma_write_lock = threading.Lock()
 
         # Thread-safe LRU cache for query embeddings to avoid repeat API calls.
         self._query_cache = OrderedDict()
@@ -115,7 +139,15 @@ class RAGPipeline:
                 self._query_cache.move_to_end(cache_key)
                 return cached
 
-        vector = self.embedding_model.embed_query(question)
+        try:
+            vector = self.embedding_model.embed_query(question)
+        except Exception as exc:
+            if _is_rate_limit_error(exc):
+                raise EmbeddingRateLimitError(
+                    "The embedding service is temporarily rate-limited. "
+                    "Please wait a few seconds and try again."
+                ) from exc
+            raise
 
         with self._query_cache_lock:
             self._query_cache[cache_key] = vector
@@ -132,6 +164,29 @@ class RAGPipeline:
             include=[],
         )
         return len(result.get("ids") or []) > 0
+
+    def _embed_documents_with_retry(self, chunks, batch_size=25, max_retries=2):
+        vectors = []
+        for start in range(0, len(chunks), batch_size):
+            batch = chunks[start:start + batch_size]
+            attempt = 0
+            while True:
+                try:
+                    vectors.extend(self.embedding_model.embed_documents(batch))
+                    break
+                except Exception as exc:
+                    if not _is_rate_limit_error(exc):
+                        raise
+                    if attempt >= max_retries:
+                        wait_hint = int(round(_extract_retry_delay(exc, default=60.0)))
+                        raise EmbeddingRateLimitError(
+                            "Gemini's free-tier embedding limit (100 chunks/minute) was reached. "
+                            f"Please wait about {wait_hint} seconds and try uploading again."
+                        ) from exc
+                    delay = _extract_retry_delay(exc, default=25.0)
+                    time.sleep(delay)
+                    attempt += 1
+        return vectors
 
     def load_pdf(self, file_path, filename, user_id, pdf_id=None):
         if not user_id:
@@ -150,7 +205,10 @@ class RAGPipeline:
         ]
 
         if not documents:
-            raise ValueError("No readable text found in this PDF.")
+            raise ValueError(
+                "No readable text found in this PDF. "
+                "If it is a scanned/image-only PDF, please upload a text-based PDF."
+            )
 
         resolved_pdf_id = pdf_id or Path(file_path).stem
         chunks = [doc.page_content for doc in documents]
@@ -166,27 +224,23 @@ class RAGPipeline:
             for index, doc in enumerate(documents)
         ]
 
-        # Batch document embeddings for reliability and throughput on large PDFs.
-        batch_size = 100
-        vectors = []
-        for start in range(0, len(chunks), batch_size):
-            batch = chunks[start:start + batch_size]
-            vectors.extend(self.embedding_model.embed_documents(batch))
+        # Embed in smaller batches with automatic retry/backoff for free-tier 429 limits.
+        batch_size = 25
+        vectors = self._embed_documents_with_retry(chunks, batch_size=batch_size)
 
         chunk_ids = [f"{resolved_pdf_id}_chunk_{i}" for i in range(len(chunks))]
 
-        # Remove any previous chunks belonging to this specific PDF directly via filter.
-        self.collection.delete(where={"pdf_id": resolved_pdf_id})
-
-        # Add chunks in batches to stay well within ChromaDB limits.
-        for start in range(0, len(chunks), batch_size):
-            end = start + batch_size
-            self.collection.add(
-                ids=chunk_ids[start:end],
-                documents=chunks[start:end],
-                embeddings=vectors[start:end],
-                metadatas=sources[start:end],
-            )
+        # Serialize ChromaDB writes to keep concurrent uploads safe.
+        with self._chroma_write_lock:
+            self.collection.delete(where={"pdf_id": resolved_pdf_id})
+            for start in range(0, len(chunks), batch_size):
+                end = start + batch_size
+                self.collection.add(
+                    ids=chunk_ids[start:end],
+                    documents=chunks[start:end],
+                    embeddings=vectors[start:end],
+                    metadatas=sources[start:end],
+                )
 
         return {
             "filename": filename,
@@ -197,16 +251,17 @@ class RAGPipeline:
 
     def delete_pdf_chunks(self, pdf_id, user_id):
         """Delete chunks belonging to one specific user's PDF without scanning the whole DB."""
-        existing = self.collection.get(
-            where={"$and": [{"pdf_id": pdf_id}, {"user_id": user_id}]},
-            include=[],
-        )
-        chunk_ids = existing.get("ids") or []
-        if chunk_ids:
-            self.collection.delete(ids=chunk_ids)
+        with self._chroma_write_lock:
+            existing = self.collection.get(
+                where={"$and": [{"pdf_id": pdf_id}, {"user_id": user_id}]},
+                include=[],
+            )
+            chunk_ids = existing.get("ids") or []
+            if chunk_ids:
+                self.collection.delete(ids=chunk_ids)
         return len(chunk_ids)
 
-    def _retrieve_sources(self, question, pdf_id, user_id, top_k=5, chunk_count=None):
+    def _retrieve_sources(self, question, pdf_id, user_id, top_k=4, chunk_count=None):
         query_vector = self._embed_query_cached(question)
 
         candidate_k = max(top_k * 2, 10)
@@ -317,7 +372,7 @@ class RAGPipeline:
 
         return messages
 
-    def prepare_answer(self, question, pdf_id, user_id, top_k=5, chunk_count=None, chat_history=None):
+    def prepare_answer(self, question, pdf_id, user_id, top_k=4, chunk_count=None, chat_history=None):
         cleaned_question = question.strip()
         if not cleaned_question:
             raise ValueError("Please enter a question.")
@@ -334,7 +389,7 @@ class RAGPipeline:
         messages = self._build_messages(cleaned_question, sources, chat_history=chat_history)
         return sources, messages
 
-    def answer(self, question, pdf_id, user_id, top_k=5, chunk_count=None, chat_history=None):
+    def answer(self, question, pdf_id, user_id, top_k=4, chunk_count=None, chat_history=None):
         sources, messages = self.prepare_answer(
             question,
             pdf_id=pdf_id,
